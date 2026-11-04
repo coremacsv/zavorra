@@ -1,7 +1,7 @@
 ﻿# =====================================================================
 #
 #   ZAVORRA  -  trova e alleggerisce cio' che parte da solo sul tuo PC
-#   Versione 1.0  -  by lozy
+#   Versione 1.1  -  by lozy
 #
 #   Windows fa partire decine di programmi ad ogni accensione senza
 #   dirtelo: servizi, attivita' pianificate, voci di avvio automatico.
@@ -16,7 +16,7 @@
 
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference    = 'SilentlyContinue'
-$VERSIONE = '1.0'
+$VERSIONE = '1.1'
 
 function Larghezza {
     $w = 100
@@ -136,19 +136,24 @@ function NomeFirmatario($percorso) {
 }
 function EMicrosoft($firmatario) {
     if (-not $firmatario) { return $false }
-    return ($firmatario -match 'Microsoft')
+    return ($firmatario -match '^Microsoft\b')
+}
+# Spegnerli lascerebbe il PC meno protetto: si mostrano ma con un avviso esplicito.
+function EProtezione($nome, $percorso) {
+    return ("$nome $percorso" -match '(?i)malwarebytes|bitdefender|kaspersky|norton|avast|\bavg\b|eset|mcafee|sophos|trend ?micro|f-secure|webroot|antivirus|firewall|vpn')
 }
 # Un servizio/attivita' punta a un eseguibile dentro una riga di comando
 # spesso tra virgolette e con parametri dietro: qui si isola solo il
 # percorso del file, che e' l'unica parte da controllare per la firma.
 function EstraiPercorsoEseguibile($comando) {
     if (-not $comando) { return $null }
-    $c = [string]$comando
+    $c = [Environment]::ExpandEnvironmentVariables([string]$comando).Trim()
     if ($c.StartsWith('"')) {
         $fine = $c.IndexOf('"', 1)
         if ($fine -gt 0) { return $c.Substring(1, $fine - 1) }
     }
-    $m = [regex]::Match($c, '^[^\s"]+\.exe', 'IgnoreCase')
+    # Il primo ".exe" chiude il percorso anche se contiene spazi ("C:\Program Files\...").
+    $m = [regex]::Match($c, '^.+?\.exe(?=\s|$)', 'IgnoreCase')
     if ($m.Success) { return $m.Value }
     return $c
 }
@@ -372,7 +377,7 @@ function ScansionaAvvio {
         $item = Get-ItemProperty -Path $k -ErrorAction SilentlyContinue
         if (-not $item) { continue }
         foreach ($pr in $item.PSObject.Properties) {
-            if ($pr.Name -like 'PS*') { continue }
+            if (@('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider') -contains $pr.Name) { continue }
             $percorso = EstraiPercorsoEseguibile $pr.Value
             $firmatario = NomeFirmatario $percorso
             if (EMicrosoft $firmatario) { continue }
@@ -468,15 +473,24 @@ function RipristinaTutto {
     }
     $riusciti = 0
     $falliti = 0
+    $nonRiusciti = [ordered]@{}
     foreach ($id in @($backup.Keys)) {
         $s = $backup[$id]
         try {
             switch ($s.tipo) {
                 'servizio' {
+                    if (-not (Get-Service -Name $s.nome -ErrorAction SilentlyContinue)) {
+                        Write-Host "  [..] Servizio non piu' presente sul PC: $($s.nome)" -ForegroundColor Gray
+                        break
+                    }
                     Set-Service -Name $s.nome -StartupType $s.avvioOriginale -ErrorAction Stop
                     Write-Host "  [OK] Servizio ripristinato: $($s.nome) -> $($s.avvioOriginale)" -ForegroundColor Green
                 }
                 'attivita' {
+                    if (-not (Get-ScheduledTask -TaskName $s.taskName -TaskPath $s.taskPath -ErrorAction SilentlyContinue)) {
+                        Write-Host "  [..] Attivita' non piu' presente sul PC: $($s.taskName)" -ForegroundColor Gray
+                        break
+                    }
                     Enable-ScheduledTask -TaskName $s.taskName -TaskPath $s.taskPath -ErrorAction Stop | Out-Null
                     Write-Host "  [OK] Attivita' riattivata: $($s.taskName)" -ForegroundColor Green
                 }
@@ -489,21 +503,28 @@ function RipristinaTutto {
                     $attuale = Join-Path (Join-Path $script:cartellaZavorra 'Disattivati') $nomeFile
                     if (Test-Path -LiteralPath $attuale) {
                         Move-Item -LiteralPath $attuale -Destination $s.percorsoOriginale -Force -ErrorAction Stop
+                        Write-Host "  [OK] File di avvio ripristinato: $nomeFile" -ForegroundColor Green
+                    } elseif (Test-Path -LiteralPath $s.percorsoOriginale) {
+                        Write-Host "  [OK] File di avvio gia' al suo posto: $nomeFile" -ForegroundColor Green
+                    } else {
+                        throw "file non trovato tra quelli messi da parte"
                     }
-                    Write-Host "  [OK] File di avvio ripristinato: $nomeFile" -ForegroundColor Green
                 }
             }
             $riusciti++
         } catch {
             Write-Host "  [XX] Non sono riuscito a ripristinare $id : $($_.Exception.Message)" -ForegroundColor Red
             $falliti++
+            $nonRiusciti[$id] = $s
         }
     }
-    $script:backup = [ordered]@{}
-    if (Test-Path -LiteralPath $fileBackup) { Remove-Item -LiteralPath $fileBackup -Force -ErrorAction SilentlyContinue }
+    # Solo cio' che e' tornato a posto esce dal backup: il resto si puo' ritentare.
+    $script:backup = $nonRiusciti
+    if ($nonRiusciti.Count -gt 0) { SalvaBackup }
+    elseif (Test-Path -LiteralPath $fileBackup) { Remove-Item -LiteralPath $fileBackup -Force -ErrorAction SilentlyContinue }
     Write-Host ""
     Write-Host "  Ripristinate $riusciti voci." -ForegroundColor White
-    if ($falliti -gt 0) { Write-Host "  $falliti non ripristinate (vedi sopra)." -ForegroundColor Yellow }
+    if ($falliti -gt 0) { Write-Host "  $falliti non ripristinate (vedi sopra): restano registrate, puoi riprovare." -ForegroundColor Yellow }
 }
 
 # =====================================================================
@@ -570,6 +591,7 @@ foreach ($v in $tutti) {
     elseif ($v.Percorso -and (Test-Path -LiteralPath $v.Percorso -ErrorAction SilentlyContinue)) { Write-Host "       NON firmato digitalmente" -ForegroundColor DarkGray }
     elseif ($v.Percorso) { Write-Host "       il file a cui punta non esiste piu' (probabilmente gia' rimosso)" -ForegroundColor DarkGray }
     if ($v.Spiegazione) { Write-Host "       cosa e': $($v.Spiegazione)" -ForegroundColor Gray }
+    if (EProtezione $v.Nome $v.Percorso) { Write-Host "       ATTENZIONE: sembra un programma di protezione, spegnilo solo se sai cosa fa." -ForegroundColor Yellow }
     if ($v.Tipo -eq 'Servizio') { Write-Host "       $(DescriviCosto $v.Processo)" -ForegroundColor Gray }
     Write-Host ""
 }
@@ -609,7 +631,7 @@ foreach ($n in $numeri) {
     if ($n -lt 1 -or $n -gt $tutti.Count) { Write-Host "  [!!] Numero $n non valido, saltato." -ForegroundColor Yellow; continue }
     $voce = $tutti[$n - 1]
     if (Alleggerisci $voce) {
-        Write-Host "  [OK] Spento: $($voce.Nome)" -ForegroundColor Green
+        Write-Host "  [OK] Non partira' piu' da solo dal prossimo avvio: $($voce.Nome)" -ForegroundColor Green
         $spenti++
     } else {
         Write-Host "  [XX] Non sono riuscito a spegnere: $($voce.Nome)" -ForegroundColor Red
